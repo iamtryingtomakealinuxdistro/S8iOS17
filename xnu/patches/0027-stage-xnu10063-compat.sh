@@ -38,3 +38,14 @@ if [ -f bsd/sweet_hfs/core/hfs.h ]; then
 HFSSTUB
 fi
 echo "Staged xnu-10063 CodeSignature and HFS nspace compatibility shims"
+
+# 3. Stub xnu-10063 closed-source AMCC/CTRR3 files required by files.arm64
+for f in osfmk/arm64/amcc_rorgn_ppl_amcc.c osfmk/arm64/amcc_rorgn_ppl_ctrr3.c; do
+    if [ ! -f "$f" ]; then
+        cat << 'AMCCSTUB' > "$f"
+#include <stdint.h>
+static const uint8_t sweet_no_amcc_rorgn __attribute__((unused)) = 0;
+AMCCSTUB
+    fi
+done
+echo "Staged xnu-10063 amcc_rorgn_ppl_amcc.c and amcc_rorgn_ppl_ctrr3.c stubs"
