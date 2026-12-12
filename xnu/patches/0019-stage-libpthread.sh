@@ -6,7 +6,7 @@ case "${MACHINE_CONFIG:-}" in
     SWEET|A5XELTE) ;;
     *) exit 0 ;;
 esac
-[[ "${MACOS_VERSION:-}" == 13.5 ]] || {
+[[ "${MACOS_VERSION:-}" == 14.5 ]] || {
     echo 'Built-in libpthread requires xnu-8796.141.3 (macOS 13.5)' >&2
     exit 1
 }
