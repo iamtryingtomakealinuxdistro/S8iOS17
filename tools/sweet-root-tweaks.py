@@ -58,7 +58,7 @@ def launchd(root):
     path = os.path.join(root, 'System/Library/xpc/launchd.plist')
     st = os.stat(path)
     plist = load(path)
-    jobs = plist['LaunchDaemons']
+    jobs = plist.get('LaunchDaemons', {})
     renamed = 0
     for job in jobs.values():
         if '_PanicOnCrash' in job:
@@ -68,7 +68,25 @@ def launchd(root):
     for k in removed:
         del jobs[k]
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    # iOS 17+: individual daemon plists in LaunchDaemons hold _PanicOnCrash
+    for ld_dir in ('System/Library/LaunchDaemons', 'System/Cryptexes/OS/System/Library/LaunchDaemons'):
+        for pf in glob.glob(os.path.join(root, ld_dir, '*.plist')):
+            if os.path.islink(pf):
+                continue
+            pst = os.stat(pf)
+            d = load(pf)
+            changed = False
+            if '_PanicOnCrash' in d:
+                d['_PanicOnCrasX'] = d.pop('_PanicOnCrash')
+                renamed += 1
+                changed = True
+            if d.get('Label') == 'com.apple.CommCenter':
+                os.unlink(pf)
+                removed.append(pf)
+                continue
+            if changed:
+                save(pf, d, pst.st_uid, pst.st_gid, pst.st_mode & 0o7777)
+    print(f'launchd/daemons: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
 
 
 def containers(root):
