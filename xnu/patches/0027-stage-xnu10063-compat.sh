@@ -30,7 +30,7 @@ if [ -f bsd/sweet_hfs/core/hfs.h ]; then
     cat << 'HFSSTUB' >> bsd/sweet_hfs/core/hfs.h
 
 #ifndef nspace_snapshot_event
-#define nspace_snapshot_event(...) do { } while (0)
+#define nspace_snapshot_event(...) (0)
 #endif
 #ifndef resolve_nspace_item
 #define resolve_nspace_item(...) (0)
