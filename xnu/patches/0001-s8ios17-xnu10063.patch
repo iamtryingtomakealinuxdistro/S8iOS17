@@ -35431,9 +35431,9 @@ index d57d48c..876fc0f 100644
 +entropy_hash_init(void)
 +{
 +#if defined(SWEET)
-+	ccdigest_init(&ccsha256_ltc_di, entropy_data.sha256_ctx);
++	ccdigest_init(&ccsha256_ltc_di, entropy_data.sha512_ctx);
 +#else
-+	SHA256_Init(&entropy_data.sha256_ctx);
++	SHA512_Init(&entropy_data.sha512_ctx);
 +#endif
 +}
 +
@@ -35441,9 +35441,9 @@ index d57d48c..876fc0f 100644
 +entropy_hash_update(const void *data, size_t nbytes)
 +{
 +#if defined(SWEET)
-+	ccdigest_update(&ccsha256_ltc_di, entropy_data.sha256_ctx, nbytes, data);
++	ccdigest_update(&ccsha256_ltc_di, entropy_data.sha512_ctx, nbytes, data);
 +#else
-+	SHA256_Update(&entropy_data.sha256_ctx, data, nbytes);
++	SHA512_Update(&entropy_data.sha512_ctx, data, nbytes);
 +#endif
 +}
 +
@@ -35451,10 +35451,10 @@ index d57d48c..876fc0f 100644
 +entropy_hash_final(void *out)
 +{
 +#if defined(SWEET)
-+	ccdigest_final(&ccsha256_ltc_di, entropy_data.sha256_ctx, out);
-+	ccdigest_ctx_clear(CCSHA256_STATE_SIZE, CCSHA256_BLOCK_SIZE, entropy_data.sha256_ctx);
++	ccdigest_final(&ccsha256_ltc_di, entropy_data.sha512_ctx, out);
++	ccdigest_ctx_clear(CCSHA256_STATE_SIZE, CCSHA256_BLOCK_SIZE, entropy_data.sha512_ctx);
 +#else
-+	SHA256_Final(out, &entropy_data.sha256_ctx);
++	SHA512_Final(out, &entropy_data.sha512_ctx);
 +#endif
 +}
 +
