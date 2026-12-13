@@ -1,0 +1,1068 @@
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+index dcbd143..4f5488f 100644
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -14,15 +14,20 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/arm64/board_config.h>
++#include <pexpert/arm64/board_config.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ 
++#if defined(DREAMLTE)
++#define A5_ALIVE_PA 0x164b0000u            /* Exynos 8895 pinctrl ALIVE */
++#else
+ #if defined(DREAMLTE)
+ #define A5_ALIVE_PA 0x164b0000u            /* Exynos 8895 pinctrl ALIVE */
+ #else
+ #define A5_ALIVE_PA 0x139b0000u
+ #endif
++#endif
+ #define A5_GPA2_CON 0x40u
+ #define A5_GPA2_DAT 0x44u
+ #define A5_GPA2_PUD 0x48u
+@@ -56,6 +61,23 @@ typedef uint8_t keys_t;
+ #define KEYS_PINS { 7, 0, 1, 5 }
+ #endif
+ 
++#if defined(DREAMLTE)
++/*
++ * Galaxy S8 (mainline exynos8895-dreamlte.dts gpio-keys, all active low):
++ * Power GPA2-4, Volume Up GPA0-3, Volume Down GPA0-4, Bixby GPA0-6 (used
++ * as Home). Bank offsets per mainline pinctrl-exynos-arm64.c
++ * (exynos8895_pin_banks0): GPA0 0x020, GPA2 0x060; DAT at +4. Boot 22/23
++ * read 0x044 (GPA1 DAT) and saw nothing. Sample = GPA0 | GPA2 << 8.
++ */
++typedef uint16_t keys_t;
++#define KEYS_SAMPLE() ((keys_t)((a5_keys_read(0x24) & 0xff) | (a5_keys_read(0x64) & 0xff) << 8))
++#define KEYS_PINS { 12, 3, 4, 6 }
++#else
++typedef uint8_t keys_t;
++#define KEYS_SAMPLE() ((keys_t)a5_keys_read(A5_GPA2_DAT))
++#define KEYS_PINS { 7, 0, 1, 5 }
++#endif
++
+ static void
+ a5_keys_wait(void)
+ {
+diff --git a/bsd/dev/a5xelte_touch.c b/bsd/dev/a5xelte_touch.c
+index ba647a8..a2b427c 100644
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -13,6 +13,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/arm64/board_config.h>
++#include <pexpert/arm64/board_config.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void thread_terminate_self(void);
+@@ -920,6 +921,310 @@ dreamlte_touch_start(void)
+ }
+ #endif /* DREAMLTE */
+ 
++#if defined(DREAMLTE)
++/*
++ * Galaxy S8 I2C devices, polled (no XNU interrupt routing for them).
++ * The loader (shim/dreamlte) ungates both USI blocks with their clock on
++ * OSCCLK, sets USI v1 I2C mode and the pins, and powers the touch rails.
++ *
++ * Touch: Samsung S6SY761 at 0x48 on hsi2c_23 (USI09, 0x108e0000), its
++ * interrupt gpa1-0 active low (boot 26: boot status 0x20, device id
++ * 0xac3761). Event protocol from mainline s6sy761.c; raw 0..4095 axes go
++ * to SweetHIDTouch's 1080x1920 grid.
++ *
++ * Battery: MAX77865 on hsi2c_32 (USI13 second HSI2C, 0x10970000), fuel
++ * gauge 0x36 and charger 0x69 (Samsung max77865_fuelgauge.c/_charger.c).
++ */
++#define S8TS_HSI2C_PA           0x108e0000u
++#define S8BAT_HSI2C_PA          0x10970000u
++#define S8TS_ALIVE_PA           0x164b0000u
++#define S8TS_GPA1_DAT           0x44u
++#define S8TS_ADDR               0x48u
++#define S8BAT_FG                0x36u
++#define S8BAT_CHG               0x69u
++#define S8TS_FINGERS            10
++#define S8_I2C_CLKIN            26000000u
++#define S8_I2C_SCL_HZ           400000u
++
++static vm_offset_t s8ts_i2c, s8ts_alive, s8bat_i2c;
++static int s8ts_sleep;
++static int s8ts_native;         /* sweetfb_native: iOS sees the whole panel */
++static bool s8ts_down[S8TS_FINGERS];
++static uint16_t s8ts_x[S8TS_FINGERS], s8ts_y[S8TS_FINGERS];
++
++/* i2c-exynos5.c: reset, Exynos8895 fast-mode timing, master auto mode. */
++static void
++s8i2c_reset(vm_offset_t bus)
++{
++	a5touch_write(bus, 0x00, a5touch_read(bus, 0x00) | (1u << 31));
++	a5touch_write(bus, 0x00, a5touch_read(bus, 0x00) & ~(1u << 31));
++	unsigned ftl = (a5touch_read(bus, 0x40) >> 16) & 7;
++	unsigned temp = S8_I2C_CLKIN / S8_I2C_SCL_HZ - (ftl + 3) * 2;
++	unsigned div = temp / 512;
++	unsigned cyc = (temp + ((ftl + 3) % (div + 1)) * 2) / (div + 1) - 2;
++	unsigned l = cyc * 64 / 100, h = cyc - l;
++	a5touch_write(bus, 0x60, l << 24 | l << 16 | l << 8);
++	a5touch_write(bus, 0x64, (l / 2) << 24 | l << 8 | h);
++	a5touch_write(bus, 0x68, div << 16 | cyc);
++	a5touch_write(bus, 0x6c, l / 2);
++	a5touch_write(bus, 0x48, a5touch_read(bus, 0x48) & ~(1u << 31));
++	a5touch_write(bus, 0x00, 0x9);
++	a5touch_write(bus, 0x08, 0xf);
++	a5touch_write(bus, 0x40, a5touch_read(bus, 0x40) | (1u << 31));
++}
++
++/* INT_STATUS: bit 7 TRANS_DONE, bits 8-11 abort/no-ack/no-dev/timeout. */
++static bool
++s8i2c_wait_done(vm_offset_t bus)
++{
++	for (unsigned us = 0; us < 20000; us++) {
++		uint32_t s = a5touch_read(bus, 0x24);
++		if (s & 0xf80u) {
++			a5touch_write(bus, 0x24, s);
++			return !(s & 0xf00u);
++		}
++		delay(1);
++	}
++	return false;
++}
++
++/* Write wlen bytes, then read rlen bytes (repeated start); STOP at the end. */
++static bool
++s8i2c_xfer(vm_offset_t bus, unsigned addr, const uint8_t *w, unsigned wlen,
++    uint8_t *r, unsigned rlen)
++{
++	a5touch_write(bus, 0x24, a5touch_read(bus, 0x24));
++	a5touch_write(bus, 0x70, addr << 10);
++	a5touch_write(bus, 0x20, 0xf80u);
++	if (wlen) {
++		a5touch_write(bus, 0x04, 3);
++		a5touch_write(bus, 0x00, 0x9 | 0x80);
++		a5touch_write(bus, 0x44, (rlen ? 0 : (1u << 17)) | wlen | (1u << 31));
++		for (unsigned i = 0; i < wlen; i++) {
++			for (unsigned n = 0; n < 1000 && (a5touch_read(bus, 0x30) & (1u << 7)); n++) {
++				delay(1);
++			}
++			a5touch_write(bus, 0x34, w[i]);
++		}
++		if (!s8i2c_wait_done(bus)) {
++			goto fail;
++		}
++	}
++	if (rlen) {
++		a5touch_write(bus, 0x04, 3);
++		a5touch_write(bus, 0x00, 0x9 | 0x40);
++		a5touch_write(bus, 0x44, (1u << 16) | (1u << 17) | rlen | (1u << 31));
++		for (unsigned i = 0; i < rlen; i++) {
++			unsigned n = 0;
++			while ((a5touch_read(bus, 0x30) & (1u << 24)) && n++ < 20000) {
++				delay(1);
++			}
++			if (a5touch_read(bus, 0x30) & (1u << 24)) {
++				goto fail;
++			}
++			r[i] = (uint8_t)a5touch_read(bus, 0x38);
++		}
++		if (!s8i2c_wait_done(bus)) {
++			goto fail;
++		}
++	}
++	a5touch_write(bus, 0x00, 0x9);
++	return true;
++fail:
++	s8i2c_reset(bus);
++	return false;
++}
++
++static bool
++s8ts_cmd_read(uint8_t cmd, uint8_t *r, unsigned rlen)
++{
++	return s8i2c_xfer(s8ts_i2c, S8TS_ADDR, &cmd, 1, r, rlen);
++}
++
++static void
++s8ts_report(const uint8_t *ev)
++{
++	if ((ev[0] & 3) != 0 || !(ev[0] & 0x3c)) {
++		return;         /* status/info event, or no touch id */
++	}
++	unsigned tid = ((ev[0] & 0x3cu) >> 2) - 1;
++	unsigned state = (ev[0] & 0xc0u) >> 6;
++	if (tid >= S8TS_FINGERS) {
++		return;
++	}
++	unsigned x = ((unsigned)ev[1] << 4) | (ev[3] >> 4);
++	unsigned y = ((unsigned)ev[2] << 4) | (ev[3] & 0xf);
++	if (s8ts_native) {
++		x = x * 1080 / 4096;
++		y = y * 1920 / 4096;
++	} else {
++		/* 1125x2436 is shown centered on the 1440x2960 panel. */
++		int px = (int)(x * 1440 / 4096) - (1440 - 1125) / 2;
++		int py = (int)(y * 2960 / 4096) - (2960 - 2436) / 2;
++		px = px < 0 ? 0 : (px > 1124 ? 1124 : px);
++		py = py < 0 ? 0 : (py > 2435 ? 2435 : py);
++		x = (unsigned)px * 1080 / 1125;
++		y = (unsigned)py * 1920 / 2436;
++	}
++	if (state == 1 || state == 2) {             /* press, move */
++		if (!s8ts_down[tid]) {
++			printf("S8 TOUCH: down id=%u x=%u y=%u\n", tid, x, y);
++		}
++		s8ts_down[tid] = true;
++		s8ts_x[tid] = (uint16_t)x;
++		s8ts_y[tid] = (uint16_t)y;
++		if (tid < 5) {
++			sweet_hid_touch((int)tid, 1, (int)x, (int)y);
++		}
++	} else if (state == 3 && s8ts_down[tid]) { /* release */
++		s8ts_down[tid] = false;
++		if (tid < 5) {
++			sweet_hid_touch((int)tid, 0, s8ts_x[tid], s8ts_y[tid]);
++		}
++	}
++}
++
++static void
++s8ts_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&s8ts_sleep, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++s8ts_thread(void *arg, wait_result_t result)
++{
++	uint8_t buf[8 * 32];
++	unsigned errors = 0;
++	(void)arg;
++	(void)result;
++	printf("S8 TOUCH: worker started\n");
++	for (;;) {
++		/* INT is level low while events are queued. */
++		if (a5touch_read(s8ts_alive, S8TS_GPA1_DAT) & 1u) {
++			s8ts_wait(8);
++			continue;
++		}
++		if (!s8ts_cmd_read(0x60, buf, 8)) {         /* READ_ONE_EVENT */
++			if (++errors <= 8 || !(errors & 255)) {
++				printf("S8 TOUCH: event read failed (%u)\n", errors);
++			}
++			s8ts_wait(20);
++			continue;
++		}
++		unsigned left = buf[7] & 0x3fu;
++		if (buf[0] && left && left < 32 &&
++		    !s8ts_cmd_read(0x61, buf + 8, left * 8)) {   /* READ_ALL_EVENT */
++			left = 0;
++		}
++		if (!buf[0]) {
++			s8ts_wait(4);       /* INT low with an empty queue */
++			continue;
++		}
++		for (unsigned i = 0; i <= left; i++) {
++			if (buf[i * 8]) {
++				s8ts_report(buf + i * 8);
++			}
++		}
++		errors = 0;
++	}
++}
++
++static bool
++s8bat_read16(unsigned addr, uint8_t reg, uint16_t *value)
++{
++	uint8_t b[2];
++	if (!s8i2c_xfer(s8bat_i2c, addr, &reg, 1, b, 2)) {
++		return false;
++	}
++	*value = (uint16_t)(b[0] | (b[1] << 8));
++	return true;
++}
++
++/*
++ * SweetBattery (patch 0124) calls this every 30 s. 0 = valid sample.
++ * MAX77865 fuel gauge: SOCREP 0x06 in 1/256 %, VCELL 0x09 in 78.125 uV,
++ * CURRENT 0x0a signed 156.25 uA (0.01 ohm sense, positive = charging).
++ * Charger: INT_OK 0xb2 bit 6 CHGIN_OK; DETAILS_01 0xb4 [3:0] 0-2 charging,
++ * 3-4 done.
++ */
++int dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
++    int *external, int *charging, int *full);
++int
++dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
++    int *external, int *charging, int *full)
++{
++	uint16_t soc, vcell, cur;
++	uint8_t reg, ok = 0, dtls = 0;
++	if (!s8bat_i2c) {
++		s8bat_i2c = ml_io_map(S8BAT_HSI2C_PA, 0x1000);
++		if (!s8bat_i2c) {
++			return -1;
++		}
++		s8i2c_reset(s8bat_i2c);
++	}
++	if (!s8bat_read16(S8BAT_FG, 0x06, &soc) || !s8bat_read16(S8BAT_FG, 0x09, &vcell) ||
++	    !s8bat_read16(S8BAT_FG, 0x0a, &cur)) {
++		return -1;
++	}
++	reg = 0xb2;
++	(void)s8i2c_xfer(s8bat_i2c, S8BAT_CHG, &reg, 1, &ok, 1);
++	reg = 0xb4;
++	(void)s8i2c_xfer(s8bat_i2c, S8BAT_CHG, &reg, 1, &dtls, 1);
++	unsigned pct = (unsigned)(soc >> 8) + ((soc & 0xffu) >= 128 ? 1 : 0);
++	*percent = pct > 100 ? 100 : pct;
++	*mv = (unsigned)((uint32_t)vcell * 78125u / 1000000u);
++	*ma = (int)((int16_t)cur) * 15625 / 100000;
++	*external = (ok & 0x40u) != 0;
++	dtls &= 0x0f;
++	*charging = *external && dtls <= 2;
++	*full = *external && (dtls == 3 || dtls == 4);
++	return (*mv >= 2800 && *mv <= 4600) ? 0 : -1;
++}
++
++static void
++dreamlte_touch_start(void)
++{
++	uint8_t b[11] = {0};
++	thread_t thread;
++	int enabled = 1;
++	(void)PE_parse_boot_argn("s8touch", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("sweetfb_native", &s8ts_native, sizeof(s8ts_native));
++	if (!enabled) {
++		printf("S8 TOUCH: disabled\n");
++		return;
++	}
++	s8ts_i2c = ml_io_map(S8TS_HSI2C_PA, 0x1000);
++	s8ts_alive = ml_io_map(S8TS_ALIVE_PA, 0x1000);
++	if (!s8ts_i2c || !s8ts_alive) {
++		printf("S8 TOUCH: MMIO mapping failed\n");
++		return;
++	}
++	s8i2c_reset(s8ts_i2c);
++	if (!s8ts_cmd_read(0x55, b, 1) || b[0] != 0x20) {     /* BOOT_STATUS */
++		printf("S8 TOUCH: no S6SY761 in application mode (status %#x)\n", b[0]);
++		return;
++	}
++	if (s8ts_cmd_read(0x52, b, 3)) {                       /* DEVICE_ID */
++		printf("S8 TOUCH: S6SY761 id %02x%02x%02x\n", b[0], b[1], b[2]);
++	}
++	uint8_t func[3] = {0x30, 0x01, 0x00};                  /* TOUCH_FUNCTION = touch */
++	uint8_t sense = 0x10;                                   /* SENSE_ON */
++	if (!s8i2c_xfer(s8ts_i2c, S8TS_ADDR, func, 3, NULL, 0) ||
++	    !s8i2c_xfer(s8ts_i2c, S8TS_ADDR, &sense, 1, NULL, 0)) {
++		printf("S8 TOUCH: enable sequence failed\n");
++		return;
++	}
++	if (kernel_thread_start(s8ts_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("S8 TOUCH: thread start failed\n");
++	}
++}
++#endif /* DREAMLTE */
++
+ void
+ a5xelte_touch_probe(void)
+ {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e70a4ce..00047a5 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -93,13 +93,41 @@ extern void sweet_usb_probe(void);
+ #define PRDT_BYTES(field)       ((field) * 16u)
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++/*
++ * Galaxy S8 (Exynos 8895) host, per the Samsung 4.4 driver and the S8
++ * loader probe (shim/dreamlte/ufs_probe.c): UTRD offsets and lengths are
++ * in bytes (UFSHCD_QUIRK_BROKEN_DWORD_UTRD), PRDT entries are 16 bytes and
++ * cover at most 4 KiB (HCI_TXPRDT_ENTRY_SIZE 12), each SCSI slot needs its
++ * HCI_UTRL_NEXUS_TYPE bit, the standard HCE register reads 0 while the host
++ * runs (UFSHCD_QUIRK_USE_OF_HCE) and UTRLCLR is inverted
++ * (UFSHCD_QUIRK_BROKEN_REQ_LIST_CLR). S-Boot leaves the device stopped
++ * (sense 02/04/02): START STOP UNIT, power condition ACTIVE, to the UFS
++ * Device well-known LUN wakes it.
++ */
++#define EXYNOS_UFS              1
++#define VS_UTRL_NEXUS_TYPE      0x40
++#define UFS_WLUN_DEVICE         0xd0
++#define UFS_ADT_NODE            "/dreamlte-ufs"
++#define UFS_DEFAULT_PART        "USERDATA"
++#define PRDT_BYTES(field)       (field)
++#else
++#define UFS_ADT_NODE            "/sweet-ufs"
++#define UFS_DEFAULT_PART        "userdata"
++#define PRDT_BYTES(field)       ((field) * 16u)
++#endif
++
+ #define UFS_BLOCK       4096u
+ #define BOUNCE_SIZE     (1u << 20)
+ #if defined(EXYNOS_UFS)
+ #define PRDT_CHUNK      4096u                   /* HCI_TXPRDT_ENTRY_SIZE 12 */
+ #else
++#if defined(EXYNOS_UFS)
++#define PRDT_CHUNK      4096u                   /* HCI_TXPRDT_ENTRY_SIZE 12 */
++#else
+ #define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
+ #endif
++#endif
+ #define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
+ #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
+ #define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
+@@ -129,6 +157,7 @@ struct ucd {
+ static struct {
+ 	vm_offset_t regs;
+ 	vm_offset_t vs_regs;                    /* Exynos vendor HCI registers */
++	vm_offset_t vs_regs;                    /* Exynos vendor HCI registers */
+ 	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
+@@ -200,10 +229,14 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
+ 	utrd->ucdba = (uint32_t)ucd_pa;
+ 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++#if defined(EXYNOS_UFS)
++	utrd->resp = 512u << 16 | 512u;
++#else
+ #if defined(EXYNOS_UFS)
+ 	utrd->resp = 512u << 16 | 512u;
+ #else
+ 	utrd->resp = (512u / 4) << 16 | (512u / 4);
++#endif
+ #endif
+ 	if (len) {
+ 		uint32_t n = 0;
+@@ -213,10 +246,14 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
+ 			ucd->prdt[n].dbc = chunk - 1;
+ 		}
++#if defined(EXYNOS_UFS)
++		utrd->prdt = 1024u << 16 | (n * (uint32_t)sizeof(ucd->prdt[0]));
++#else
+ #if defined(EXYNOS_UFS)
+ 		utrd->prdt = 1024u << 16 | (n * (uint32_t)sizeof(ucd->prdt[0]));
+ #else
+ 		utrd->prdt = (1024u / 4) << 16 | n;
++#endif
+ #endif
+ 	}
+ 
+@@ -241,6 +278,9 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	}
+ 	__builtin_arm_dsb(0xf);
+ 
++#if defined(EXYNOS_UFS)
++	*(volatile uint32_t *)(su.vs_regs + VS_UTRL_NEXUS_TYPE) |= 1;  /* slot 0: SCSI */
++#endif
+ #if defined(EXYNOS_UFS)
+ 	*(volatile uint32_t *)(su.vs_regs + VS_UTRL_NEXUS_TYPE) |= 1;  /* slot 0: SCSI */
+ #endif
+@@ -259,8 +299,10 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	while (ufs_rd(REG_UTRLDBR) & 1) {
+ 		uint64_t now = mach_absolute_time();
+ 		if (now > deadline) {
++#if !defined(EXYNOS_UFS)
+ #if !defined(EXYNOS_UFS)
+ 			ufs_wr(REG_UTRLCLR, ~1u);
++#endif
+ #endif
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
+ 			return ETIMEDOUT;
+@@ -399,11 +441,16 @@ static int
+ ufs_take_over_host(void)
+ {
+ 	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++#if defined(EXYNOS_UFS)
++	(void)hce;
++	if (!(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
++#else
+ #if defined(EXYNOS_UFS)
+ 	(void)hce;
+ 	if (!(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
+ #else
+ 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
++#endif
+ #endif
+ 		printf("SWEET UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
+ 		return ENXIO;
+@@ -659,6 +706,9 @@ sweet_ufs_init(void)
+ 	su.wait = (wait == 1);
+ 
+ 	su.regs = ml_io_map(reg[0], reg[1]);
++#if defined(EXYNOS_UFS)
++	su.vs_regs = ml_io_map(reg[2], reg[3]);
++#endif
+ #if defined(EXYNOS_UFS)
+ 	su.vs_regs = ml_io_map(reg[2], reg[3]);
+ #endif
+@@ -677,6 +727,15 @@ sweet_ufs_init(void)
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	error = ufs_take_over_host();
++#if defined(EXYNOS_UFS)
++	if (!error) {
++		static const uint8_t ssu_active[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
++		su.lun = UFS_WLUN_DEVICE;
++		error = ufs_scsi(ssu_active, sizeof(ssu_active), 0, false);
++		su.lun = 0;
++		printf("SWEET UFS: START STOP UNIT (ACTIVE) to the device W-LUN: %d\n", error);
++	}
++#endif
+ #if defined(EXYNOS_UFS)
+ 	if (!error) {
+ 		static const uint8_t ssu_active[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 3859b96..70f8568 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -63,6 +63,8 @@ extern "C" {
+ #include <uuid/uuid.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
+ #include <sys/sysctl.h>
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 0535b28..27c2f54 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -20,11 +20,21 @@ static inline int sweet_spmi_init(void) { return -1; }
+ static inline int sweet_spmi_read(unsigned, unsigned, uint8_t *) { return -1; }
+ #define SWEET_BAT_MAH 3000u
+ #else
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++/* Galaxy S8: MAX77865 fuel gauge (bsd/dev/a5xelte_touch.c). */
++extern "C" int dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
++    int *external, int *charging, int *full);
++static inline int sweet_spmi_init(void) { return -1; }
++static inline int sweet_spmi_read(unsigned, unsigned, uint8_t *) { return -1; }
++#define SWEET_BAT_MAH 3000u
++#else
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ #define SWEET_BAT_MAH 5020u
+ #endif
++#define SWEET_BAT_MAH 5020u
++#endif
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -216,6 +226,15 @@ SweetBattery::estimatePercent(unsigned mv)
+ void
+ SweetBattery::poll(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	unsigned pct = 0, s8mv = 0;
++	int s8ma = 0, ext = 0, chg = 0, full = 0;
++	if (fReal && dreamlte_battery_read(&pct, &s8mv, &s8ma, &ext, &chg, &full) == 0) {
++		publish(full ? 100 : pct, s8mv, s8ma, ext != 0, ext != 0, chg != 0, full != 0, true, true);
++	} else {
++		publish(100, 4200, 0, true, true, false, true, false, false);
++	}
++#else
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	unsigned pct = 0, s8mv = 0;
+ 	int s8ma = 0, ext = 0, chg = 0, full = 0;
+@@ -288,10 +307,14 @@ SweetBattery::start(IOService *provider)
+ 	int real = 0;
+ #endif
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	fReal = real == 1;
++#else
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	fReal = real == 1;
+ #else
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
++#endif
+ #endif
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 5bd24a7..4442edc 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -20,6 +20,9 @@
+ #if defined(DREAMLTE)
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #endif
++#if defined(DREAMLTE)
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#endif
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+@@ -87,6 +90,12 @@ SweetCPU::start(IOService *provider)
+ #if defined(A5XELTE)
+ 	/* Linux's Exynos7580 DT: logical 0..3 = MPIDR 0..3;
+ 	 * logical 4..7 = MPIDR 0x100..0x103. */
++#if defined(DREAMLTE)
++	/* Exynos 8895: logical 0..3 = A53 MPIDR 0x100..0x103 (boot cluster);
++	 * logical 4..7 = Mongoose M2 MPIDR 0..3. */
++	uint32_t expected_mpidr = cpu->cpu_id < 4 ? 0x100U + cpu->cpu_id :
++	    cpu->cpu_id - 4;
++#else
+ #if defined(DREAMLTE)
+ 	/* Exynos 8895: logical 0..3 = A53 MPIDR 0x100..0x103 (boot cluster);
+ 	 * logical 4..7 = Mongoose M2 MPIDR 0..3. */
+@@ -95,6 +104,7 @@ SweetCPU::start(IOService *provider)
+ #else
+ 	uint32_t expected_mpidr = cpu->cpu_id < 4 ? cpu->cpu_id :
+ 	    0x100U + cpu->cpu_id - 4;
++#endif
+ #endif
+ 	if (cpu->phys_id != expected_mpidr ||
+ 	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
+@@ -296,6 +306,55 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ 	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
+ 	IOLog(CPU_PORT_NAME " CPU: cpu=%u CPU_ON target=0x%x entry_pa=0x%llx context=%u\n",
+ 	    getCPUNumber(), cpu->phys_id, (uint64_t)entry, getCPUNumber());
++#if defined(DREAMLTE)
++	{
++		/*
++		 * The entry is in the high RAM bank (0x88xxxxxxx); the loader probe
++		 * that started a core used a low entry. Exynos firmware keeps the
++		 * CPU_ON entry in a 32-bit PMU INFORM register, so give it a
++		 * trampoline in the unused low bank: ldr x1, 8; br x1; .quad entry.
++		 */
++		static vm_offset_t tramp;
++		const uint64_t tramp_pa = 0x8f000000ULL;
++		if (tramp == 0) {
++			tramp = ml_io_map(tramp_pa, 0x1000);
++		}
++		volatile uint32_t *t = (volatile uint32_t *)tramp;
++		t[0] = 0x58000041;              /* ldr x1, #8 */
++		t[1] = 0xd61f0020;              /* br x1 */
++		t[2] = (uint32_t)entry;
++		t[3] = (uint32_t)((uint64_t)entry >> 32);
++		__builtin_arm_dsb(DSB_SY);
++		IOLog(CPU_PORT_NAME " CPU: cpu=%u entry 0x%llx via low trampoline 0x%llx\n",
++		    getCPUNumber(), (uint64_t)entry, tramp_pa);
++		entry = (vm_offset_t)tramp_pa;
++		static vm_offset_t pmu;
++		if (pmu == 0) {
++			pmu = ml_io_map(0x16480000, 0x10000);
++		}
++		uint32_t off = 0x2000 + (uint32_t)(((((cpu->phys_id >> 8) & 0xf) << 2) |
++		    (cpu->phys_id & 0xf)) * 0x80);
++		volatile uint32_t *cfg = (volatile uint32_t *)(pmu + off);
++		/*
++		 * The sequence that started a core in the loader probe: PSCI
++		 * CPU_ON, then a PMU power-up (LOCAL_PWR_CFG 0 -> 0xF), then CPU_ON
++		 * again (below). Boot 20 skipped the 0 -> 0xF edge (cfg was left
++		 * at 0xF) and the core never came alive, so power it down first.
++		 */
++		cfg[0] &= ~0xfu;
++		for (int i = 0; i < 10000 && (cfg[1] & 0xf) != 0; i++) {
++			IODelay(1);
++		}
++		__builtin_arm_dsb(DSB_SY);
++		int32_t rc0 = sweet_psci_cpu_on(cpu->phys_id, entry, getCPUNumber());
++		cfg[0] |= 0xf;                  /* CPUn_CONFIGURATION: LOCAL_PWR_CFG */
++		for (int i = 0; i < 10000 && (cfg[1] & 0xf) != 0xf; i++) {
++			IODelay(1);
++		}
++		IOLog(CPU_PORT_NAME " CPU: cpu=%u first CPU_ON rc=%d, PMU power-up cfg=0x%x status=0x%x\n",
++		    getCPUNumber(), rc0, cfg[0], cfg[1]);
++	}
++#endif
+ #if defined(DREAMLTE)
+ 	{
+ 		/*
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ec6b9da..881dee4 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -49,6 +49,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/arm64/board_config.h>
++#include <pexpert/arm64/board_config.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
+ 
+@@ -124,6 +125,9 @@ public:
+ 	IOLock       *fPresentLock;   /* one panel copy at a time */
+ 	uint64_t      fLastPresent;   /* mach_absolute_time of the last copy */
+ 	uint64_t      fMinGap;        /* 1/hz in timebase ticks */
++	IOLock       *fPresentLock;   /* one panel copy at a time */
++	uint64_t      fLastPresent;   /* mach_absolute_time of the last copy */
++	uint64_t      fMinGap;        /* 1/hz in timebase ticks */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -225,6 +229,11 @@ AppleCLCD::start(IOService *provider)
+ 	if (fPresentLock == NULL) {
+ 		return false;
+ 	}
++	fMinGap = 26000000ULL / (hz == 0 ? 60 : hz);     /* 26 MHz timebase */
++	fPresentLock = IOLockAlloc();
++	if (fPresentLock == NULL) {
++		return false;
++	}
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -346,6 +355,36 @@ sweet_fb_wait_frame_done(void)
+ }
+ #endif
+ 
++#if defined(DREAMLTE)
++/*
++ * Boot 31 video: torn frames (top half of one screen, bottom of the
++ * next). DECON_F fetches the panel memory at 60 Hz (boot 30 probe: 30
++ * frame-done events per 0.5 s) while we copy into it. Start each copy
++ * right after a frame-done (INTERRUPT_PENDING 0x4c bit 13, source
++ * enabled in INTERRUPT_ENABLE 0x40; the SPI is not routed), so the copy
++ * runs ahead of the next fetch.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++static vm_offset_t sweet_fb_decon;
++
++static void
++sweet_fb_wait_frame_done(void)
++{
++	if (sweet_fb_decon == 0) {
++		sweet_fb_decon = ml_io_map(0x12860000, 0x1000);
++		if (sweet_fb_decon == 0) {
++			return;
++		}
++		*(volatile uint32_t *)(sweet_fb_decon + 0x40) |= (1u << 13) | 1u;
++	}
++	volatile uint32_t *pend = (volatile uint32_t *)(sweet_fb_decon + 0x4c);
++	*pend = 1u << 13;
++	for (int i = 0; i < 200 && !(*pend & (1u << 13)); i++) {
++		IODelay(100);
++	}
++}
++#endif
++
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
+@@ -385,6 +424,10 @@ AppleCLCD::present(const uint8_t *rec)
+ #if defined(DREAMLTE)
+ 	sweet_fb_wait_frame_done();
+ #endif
++	IOLockLock(fPresentLock);
++#if defined(DREAMLTE)
++	sweet_fb_wait_frame_done();
++#endif
+ 
+ 
+ 	if (!fConsolePaused) {
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index f382576..070a061 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1912,10 +1912,14 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #endif
+ 
+ 	// Slide the physical aperture to a random page-aligned location within the slide range
++#if defined(DREAMLTE)
++	uint64_t physmap_slide = 0;
++#else
+ #if defined(DREAMLTE)
+ 	uint64_t physmap_slide = 0;
+ #else
+ 	uint64_t physmap_slide = early_random() & ARM64_PHYSMAP_SLIDE_MASK & ~((uint64_t)PAGE_MASK);
++#endif
+ #endif
+ 	assert(physmap_slide < ARM64_PHYSMAP_SLIDE_RANGE);
+ 
+@@ -1923,6 +1927,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(DREAMLTE) && !XNU_MONITOR
+ 	physmap_base = ROUND_TWIG(physmap_base);
+ #endif
++#if defined(DREAMLTE) && !XNU_MONITOR
++	physmap_base = ROUND_TWIG(physmap_base);
++#endif
+ 
+ #if XNU_MONITOR
+ 	physmap_base = ROUND_TWIG(physmap_base);
+@@ -2324,6 +2331,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	va_l1 = dynamic_memory_begin;
+ 	va_l1_end = va_l1 + ((2 + (mem_segments * 10)) << 20);
+ 	va_l1_end += round_page(args->Video.v_height * args->Video.v_rowBytes);
++#if defined(DREAMLTE)
++	va_l1_end += round_page((vm_size_t)A5_FB_STRIDE * A5_FB_HEIGHT) + (64ULL << 20);
++#endif
+ #if defined(DREAMLTE)
+ 	va_l1_end += round_page((vm_size_t)A5_FB_STRIDE * A5_FB_HEIGHT) + (64ULL << 20);
+ #endif
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index efc66d6..10f6c3a 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2193,10 +2193,14 @@ ml_set_decrementer(uint32_t dec_value)
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func(dec_value);
+ 	} else {
++#if defined(A5_USE_PHYS_TIMER)
++		__builtin_arm_wsr64("CNTP_TVAL_EL0", (uint64_t)dec_value);
++#else
+ #if defined(A5_USE_PHYS_TIMER)
+ 		__builtin_arm_wsr64("CNTP_TVAL_EL0", (uint64_t)dec_value);
+ #else
+ 		__builtin_arm_wsr64("CNTV_TVAL_EL0", (uint64_t)dec_value);
++#endif
+ #endif
+ 	}
+ }
+@@ -2334,10 +2338,14 @@ ml_get_decrementer(void)
+ 	} else {
+ 		uint64_t wide_val;
+ 
++#if defined(A5_USE_PHYS_TIMER)
++		wide_val = __builtin_arm_rsr64("CNTP_TVAL_EL0");
++#else
+ #if defined(A5_USE_PHYS_TIMER)
+ 		wide_val = __builtin_arm_rsr64("CNTP_TVAL_EL0");
+ #else
+ 		wide_val = __builtin_arm_rsr64("CNTV_TVAL_EL0");
++#endif
+ #endif
+ 		dec = (uint32_t)wide_val;
+ 		assert(wide_val == (uint64_t)dec);
+@@ -2361,10 +2369,14 @@ ml_enable_monitor(void)
+ boolean_t
+ ml_get_timer_pending(void)
+ {
++#if defined(A5_USE_PHYS_TIMER)
++	uint64_t cntv_ctl = __builtin_arm_rsr64("CNTP_CTL_EL0");
++#else
+ #if defined(A5_USE_PHYS_TIMER)
+ 	uint64_t cntv_ctl = __builtin_arm_rsr64("CNTP_CTL_EL0");
+ #else
+ 	uint64_t cntv_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++#endif
+ #endif
+ 	return ((cntv_ctl & CNTV_CTL_EL0_ISTATUS) != 0) ? TRUE : FALSE;
+ }
+@@ -2442,6 +2454,10 @@ _enable_virtual_timer(void)
+ {
+ 	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
++#if defined(A5_USE_PHYS_TIMER)
++	__builtin_arm_wsr64("CNTP_CTL_EL0", cntvctl);   /* same ENABLE bit */
++	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
++#else
+ #if defined(A5_USE_PHYS_TIMER)
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", cntvctl);   /* same ENABLE bit */
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
+@@ -2450,6 +2466,7 @@ _enable_virtual_timer(void)
+ 	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+ 	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
+ #endif
++#endif
+ }
+ 
+ void
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index dbddc01..df05194 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -1723,8 +1723,8 @@ kalloc_type_create_zones_fixed(
+ 		}
+ 
+ 		zone_carry = 0;
+-		assert(n_zones_sig + n_zones_type + 1 <= 32);
+-		zone_t kt_zones_for_size[32] = {};
++		assert(n_zones_sig + n_zones_type + 1 <= 64);
++		zone_t kt_zones_for_size[64] = {};
+ 		kalloc_type_create_zone_for_size(kt_zones_for_size,
+ 		    n_zones_sig + n_zones_type, z_size);
+ 
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 7c9817b..bcb3629 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1191,6 +1191,9 @@ vm_page_bootstrap(
+ 	 */
+ 
+ 	kernel_debug_string_early("pmap_startup");
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	kprintf("A5 vm: vm_page_bootstrap -> pmap_startup\n");
++#endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	kprintf("A5 vm: vm_page_bootstrap -> pmap_startup\n");
+ #endif
+@@ -1458,6 +1461,9 @@ pmap_startup(
+ 
+ 
+ 	vm_pages = (vm_page_t) pmap_steal_freeable_memory(npages * sizeof *vm_pages);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	kprintf("A5 vm: npages=%u vm_pages=%p mem_sz=%#llx\n", npages, vm_pages, (unsigned long long)mem_sz);
++#endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	kprintf("A5 vm: npages=%u vm_pages=%p mem_sz=%#llx\n", npages, vm_pages, (unsigned long long)mem_sz);
+ #endif
+@@ -1602,6 +1608,9 @@ pmap_startup(
+ 		}
+ 	}
+ 	vm_page_pages = vm_pages_count; /* used to report to user space */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	kprintf("A5 vm: %u pages initialized, releasing\n", vm_pages_count);
++#endif
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	kprintf("A5 vm: %u pages initialized, releasing\n", vm_pages_count);
+ #endif
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index c1b5cb1..e36f7e5 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -176,9 +176,11 @@ pe_arm_get_soc_base_phys(void)
+ 			SecureDTGetProperty(entryP, "ranges", (void const **)&ranges_prop, &prop_size);
+ 			gPESoCBasePhys = *(ranges_prop + 1);
+ 		}
++		if (gPESoCBasePhys == 0)
++			gPESoCBasePhys = 0x10000000;
+ 		return gPESoCBasePhys;
+ 	}
+-	return 0;
++	return 0x10000000;
+ }
+ 
+ extern void     fleh_fiq_generic(void);
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 3073c2a..9c1cbff 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -824,6 +824,59 @@ klog_putc(uint8_t c)
+ }
+ #endif
+ 
++#if defined(DREAMLTE)
++/*
++ * Copy of the console in TWRP's ramoops pmsg zone, in persistent_ram
++ * format (sig "DBGC", start, size, ring data), appended to the loader's
++ * text there. After a forced reboot TWRP shows loader + kernel log as
++ * /sys/fs/pstore/pmsg-ramoops-0. (The dump zone survives too but this
++ * TWRP does not expose it; the console zone header sits on RAM cells that
++ * lose the same bits on every forced reboot.)
++ */
++#define KLOG_CAP        (A5_KLOG_SIZE - 12)
++static volatile uint32_t *klog_hdr;
++static volatile uint8_t *klog_data;
++static uint32_t klog_start, klog_size;
++static void klog_putc(uint8_t c);
++
++static void
++klog_init(void)
++{
++	klog_hdr = (volatile uint32_t *)ml_io_map(A5_KLOG_PHYS, A5_KLOG_SIZE);
++	if (klog_hdr == NULL) {
++		return;
++	}
++	klog_data = (volatile uint8_t *)(klog_hdr + 3);
++	/* Continue after the loader's text if its header is sane. */
++	if (klog_hdr[0] == 0x43474244u && klog_hdr[1] == klog_hdr[2] &&
++	    klog_hdr[2] < KLOG_CAP - 0x10000) {
++		klog_start = klog_size = klog_hdr[2];
++	} else {
++		klog_hdr[0] = 0x43474244u;
++		klog_start = klog_size = 0;
++	}
++	const char *banner = "\n--- XNU console ---\n";
++	for (; *banner; banner++) {
++		klog_putc((uint8_t)*banner);
++	}
++}
++
++static void
++klog_putc(uint8_t c)
++{
++	if (klog_data == NULL) {
++		return;
++	}
++	klog_data[klog_start] = c;
++	klog_start = (klog_start + 1) % KLOG_CAP;
++	if (klog_size < KLOG_CAP) {
++		klog_size++;
++	}
++	klog_hdr[1] = klog_start;
++	klog_hdr[2] = klog_size;
++}
++#endif
++
+ static void
+ fbcon_clear_row(uint32_t row)
+ {
+@@ -864,6 +917,9 @@ fbcon_transmit_ready(void)
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++#if defined(DREAMLTE)
++	klog_putc(c);
++#endif
+ #if defined(DREAMLTE)
+ 	klog_putc(c);
+ #endif
+@@ -946,6 +1002,9 @@ fbcon_probe(void)
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");
+ 	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
++#if defined(DREAMLTE)
++	klog_init();
++#endif
+ #if defined(DREAMLTE)
+ 	klog_init();
+ #endif
+diff --git a/pexpert/pexpert/arm64/A5XELTE.h b/pexpert/pexpert/arm64/A5XELTE.h
+index a46c3bd..236c4c2 100644
+--- a/pexpert/pexpert/arm64/A5XELTE.h
++++ b/pexpert/pexpert/arm64/A5XELTE.h
+@@ -98,6 +98,43 @@
+ #define A5_TOUCH_DEFAULT              1
+ #endif
+ 
++/*
++ * Samsung Galaxy S8 (SM-G950F, dreamlte, Exynos 8895) build of this port.
++ * Same Samsung S-Boot handoff, GIC-400, 26 MHz timer and Cortex-A53 boot
++ * cluster as the A5; the board facts that differ are below.
++ */
++#define DREAMLTE                      1
++#if defined(DREAMLTE)
++#define A5_FB_PHYS                    0xcc000000  /* s3cfb.bootloaderfb */
++#define A5_FB_WIDTH                   1440
++#define A5_FB_HEIGHT                  2960
++#define A5_FB_STRIDE                  5760        /* bytes per row */
++#define A5_FB_2M_BLOCKS               9           /* 1440*2960*4 bytes */
++#define A5_ENTRY_MARKER_PHYS          0x920ff000  /* slot in the loader's pstore text */
++#define A5_BOOT_MPIDR                 0x100       /* first Cortex-A53 */
++#define A5_KEYS_DEFAULT               1           /* S8 keys: GPA0/GPA2 */
++#define A5_TOUCH_DEFAULT              0           /* A5 ZT7538 path absent */
++#define A5_KLOG_PHYS                  0x92180000  /* TWRP ramoops pmsg zone */
++#define A5_KLOG_SIZE                  0x80000
++/* Samsung's S8 kernel DT: arch timer "use-physical-timer". The EL1
++ * virtual timer is not usable on the secondary cores (boot 22/24: 4
++ * CPUs up, then sleeping threads and workqueue threads never ran).
++ * Use the non-secure physical timer, PPI 14 = INTID 30. */
++#define A5_USE_PHYS_TIMER             1
++#undef A5XELTE_VTIMER_INTID
++#define A5XELTE_VTIMER_INTID         30
++#else
++#define A5_FB_PHYS                    0x67000000
++#define A5_FB_WIDTH                   1080
++#define A5_FB_HEIGHT                  1920
++#define A5_FB_STRIDE                  4320
++#define A5_FB_2M_BLOCKS               5
++#define A5_ENTRY_MARKER_PHYS          0x469ff100
++#define A5_BOOT_MPIDR                 0
++#define A5_KEYS_DEFAULT               1
++#define A5_TOUCH_DEFAULT              1
++#endif
++
+ #ifndef ASSEMBLER
+ #define PLATFORM_PANIC_LOG_DISABLED
+ #endif
