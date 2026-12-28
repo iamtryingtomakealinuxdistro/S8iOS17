@@ -32433,11 +32433,12 @@ index 8fe43b6..3c6b2f6 100644
  	arm_setup_pre_sign();
  
  	arm_slide_rebase_and_sign_image();
-@@ -362,6 +365,13 @@ arm_init(
+@@ -362,6 +365,14 @@ arm_init(
  	BootArgs = args = &const_boot_args;
  
  	cpu_data_init(&BootCpuData);
 +#if defined(A5XELTE)
++	__builtin_arm_wsr64("TPIDR_EL1", (uint64_t)(uintptr_t)&BootCpuData);
 +	/* Samsung firmware can leave CNTVCT_EL0 at an arbitrary epoch.  XNU
 +	 * reserves its top bit for processor-idle accounting, so start the
 +	 * boot CPU's Mach time at one tick without changing the hardware timer. */
