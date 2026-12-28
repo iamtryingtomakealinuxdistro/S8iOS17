@@ -1,6 +1,6 @@
 diff -ruN a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
---- a/osfmk/arm/arm_init.c	2026-12-28 16:53:33.525357586 +1100
-+++ b/osfmk/arm/arm_init.c	2026-12-28 16:53:35.630357391 +1100
+--- a/osfmk/arm/arm_init.c	2026-12-28 19:00:00.826732891 +1100
++++ b/osfmk/arm/arm_init.c	2026-12-28 19:00:02.895732723 +1100
 @@ -1,860 +0,0 @@
 -/*
 - * Copyright (c) 2007-2021 Apple Inc. All rights reserved.
@@ -863,8 +863,8 @@ diff -ruN a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
 -	cpu_idle_exit(TRUE);
 -}
 diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
---- a/osfmk/arm64/arm_vm_init.c	2026-12-28 16:53:34.122357531 +1100
-+++ b/osfmk/arm64/arm_vm_init.c	2026-12-28 16:53:35.631969040 +1100
+--- a/osfmk/arm64/arm_vm_init.c	2026-12-28 19:00:01.416732843 +1100
++++ b/osfmk/arm64/arm_vm_init.c	2026-12-28 19:00:02.896621596 +1100
 @@ -1830,7 +1830,7 @@
  #define ARM64_PHYSMAP_ALIGNMENT_PADDING (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE)
  #endif
@@ -916,8 +916,8 @@ diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
  	sweet_early_relocate(SWEET_EARLY_FB_VA);
  #endif
 diff -ruN a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
---- a/osfmk/arm64/sweet_early.c	2026-12-28 16:53:34.737357474 +1100
-+++ b/osfmk/arm64/sweet_early.c	2026-12-28 16:53:35.632009839 +1100
+--- a/osfmk/arm64/sweet_early.c	2026-12-28 19:00:02.015732794 +1100
++++ b/osfmk/arm64/sweet_early.c	2026-12-28 19:00:02.896711194 +1100
 @@ -12,7 +12,8 @@
  #include <kern/misc_protos.h>
  
@@ -938,9 +938,9 @@ diff -ruN a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
  #elif defined(SWEET)
  #include <stdint.h>
 diff -ruN a/pexpert/gen/device_tree.c b/pexpert/gen/device_tree.c
---- a/pexpert/gen/device_tree.c	2026-12-28 16:53:35.341357418 +1100
-+++ b/pexpert/gen/device_tree.c	2026-12-28 16:53:35.632033874 +1100
-@@ -61,9 +61,11 @@
+--- a/pexpert/gen/device_tree.c	2026-12-28 19:00:02.601732747 +1100
++++ b/pexpert/gen/device_tree.c	2026-12-28 19:00:02.896771586 +1100
+@@ -61,9 +61,15 @@
  static inline void
  assert_in_dt_region(vm_offset_t const start, vm_offset_t const end, void const *p)
  {
@@ -948,6 +948,10 @@ diff -ruN a/pexpert/gen/device_tree.c b/pexpert/gen/device_tree.c
  	if ((vm_offset_t)p < start || (vm_offset_t)p > end) {
  		panic("Device tree pointer outside of device tree region: pointer %p, DTEnd %lx", p, (unsigned long)DTEnd);
  	}
++#else
++	(void)start;
++	(void)end;
++	(void)p;
 +#endif
  }
  #define ASSERT_IN_DT(p) assert_in_dt_region((vm_offset_t)DTRootNode, (vm_offset_t)DTEnd, (p))
