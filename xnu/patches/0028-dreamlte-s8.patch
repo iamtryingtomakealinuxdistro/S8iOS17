@@ -1,20 +1,25 @@
-diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
---- a/osfmk/arm/arm_init.c
-+++ b/osfmk/arm/arm_init.c
-@@ -379,7 +379,7 @@ arm_init(
- 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+diff -ruN a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c	2026-12-28 16:24:06.844286862 +1100
++++ b/osfmk/arm/arm_init.c	2026-12-28 16:24:08.385910253 +1100
+@@ -382,12 +382,14 @@
  	sweet_early_mark(2, "PE_init_platform done");
  
--#if __arm64__
-+#if __arm64__ && !defined(SWEET)
+ #if __arm64__
++#if !defined(SWEET)
  	configure_timer_apple_regs();
- #endif
+ 	wfe_timeout_configure();
+ 	wfe_timeout_init();
  
-diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index f382576..5dfe9eb 100644
---- a/osfmk/arm64/arm_vm_init.c
-+++ b/osfmk/arm64/arm_vm_init.c
-@@ -1830,7 +1830,7 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 	configure_misc_apple_boot_args();
+ 	configure_misc_apple_regs(true);
++#endif
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	unsigned long const *platform_stall_ptr = NULL;
+diff -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c	2026-12-28 16:24:07.462185070 +1100
++++ b/osfmk/arm64/arm_vm_init.c	2026-12-28 16:24:08.386212277 +1100
+@@ -1830,7 +1830,7 @@
  #define ARM64_PHYSMAP_ALIGNMENT_PADDING (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE)
  #endif
  
@@ -23,12 +28,11 @@ index f382576..5dfe9eb 100644
  /*
   * The reserved low-globals/kernel region is excluded from VM allocation.
   * Use the otherwise empty 32MB block above low globals and below gVirtBase
-@@ -1847,12 +1847,23 @@ sweet_early_map_final(void)
+@@ -1847,11 +1847,22 @@
  	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
  	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
  	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
 +#if defined(DREAMLTE)
-+	/* S8 framebuffer at 0xCC000000 is 1440x2960x4 (~16.26 MiB) -> 9 x 2 MiB L2 blocks */
 +	for (unsigned i = 0; i < 9; i++) {
 +		assert(slot[i] == ARM_TTE_EMPTY);
 +		slot[i] = ((uint64_t)A5_FB_PHYS + (uint64_t)i * ARM_TT_L2_SIZE) |
@@ -44,10 +48,10 @@ index f382576..5dfe9eb 100644
  	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
  	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
 +#endif
+ 	__asm__ volatile("dsb ishst" ::: "memory");
  }
  #endif
- 
-@@ -2193,7 +2204,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2193,7 +2204,7 @@
  
  	arm_set_user_tbi();
  
@@ -56,7 +60,7 @@ index f382576..5dfe9eb 100644
  	/* phystokv() must still refer to the bootstrap aperture here. */
  	sweet_early_map_final();
  #endif
-@@ -2202,7 +2213,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2202,7 +2213,7 @@
  
  	ml_enable_monitor();
  
@@ -65,10 +69,9 @@ index f382576..5dfe9eb 100644
  	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
  	sweet_early_relocate(SWEET_EARLY_FB_VA);
  #endif
-diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
-index d4f3ca3..492f42b 100644
---- a/osfmk/arm64/sweet_early.c
-+++ b/osfmk/arm64/sweet_early.c
+diff -ruN a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c	2026-12-28 16:24:08.093372658 +1100
++++ b/osfmk/arm64/sweet_early.c	2026-12-28 16:24:08.386267869 +1100
 @@ -12,7 +12,8 @@
  #include <kern/misc_protos.h>
  
@@ -79,7 +82,7 @@ index d4f3ca3..492f42b 100644
  #define A5_STRIDE (A5_FB_STRIDE / 4u)
  #define A5_SCALE 2u
  #define A5_ROW_HEIGHT (16u * A5_SCALE)
-@@ -109,7 +110,7 @@ sweet_early_panic(const char *fmt, va_list *args)
+@@ -109,7 +110,7 @@
  	__asm__ volatile("dsb sy" ::: "memory");
  }
  
@@ -88,18 +91,3 @@ index d4f3ca3..492f42b 100644
  void sweet_early_disable(void) { a5_active = 0; }
  #elif defined(SWEET)
  #include <stdint.h>
-diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
-index dbddc01..df05194 100644
---- a/osfmk/kern/kalloc.c
-+++ b/osfmk/kern/kalloc.c
-@@ -1723,8 +1723,8 @@ kalloc_type_create_zones_fixed(
- 		}
- 
- 		zone_carry = 0;
--		assert(n_zones_sig + n_zones_type + 1 <= 32);
--		zone_t kt_zones_for_size[32] = {};
-+		assert(n_zones_sig + n_zones_type + 1 <= 64);
-+		zone_t kt_zones_for_size[64] = {};
- 		kalloc_type_create_zone_for_size(kt_zones_for_size,
- 		    n_zones_sig + n_zones_type, z_size);
- 
