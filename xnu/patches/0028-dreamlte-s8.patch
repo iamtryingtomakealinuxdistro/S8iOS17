@@ -11,20 +11,31 @@ index f382576..5dfe9eb 100644
  /*
   * The reserved low-globals/kernel region is excluded from VM allocation.
   * Use the otherwise empty 32MB block above low globals and below gVirtBase
-@@ -1848,7 +1848,11 @@ sweet_early_map_final(void)
+@@ -1847,12 +1847,23 @@ sweet_early_map_final(void)
+ 	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
  	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
  	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
- 	assert(*slot == ARM_TTE_EMPTY);
--	*slot = 0x9c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
-+	#if defined(DREAMLTE)
-+	*slot = (uint64_t)A5_FB_PHYS |
++#if defined(DREAMLTE)
++	/* S8 framebuffer at 0xCC000000 is 1440x2960x4 (~16.26 MiB) -> 9 x 2 MiB L2 blocks */
++	for (unsigned i = 0; i < 9; i++) {
++		assert(slot[i] == ARM_TTE_EMPTY);
++		slot[i] = ((uint64_t)A5_FB_PHYS + (uint64_t)i * ARM_TT_L2_SIZE) |
++		    ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	}
 +#else
-+	*slot = 0x9c000000ULL |
-+#endif ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 	assert(*slot == ARM_TTE_EMPTY);
+ 	*slot = 0x9c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
  	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
  	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
  	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
-@@ -2193,7 +2197,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
++#endif
+ }
+ #endif
+ 
+@@ -2193,7 +2204,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  
  	arm_set_user_tbi();
  
@@ -33,7 +44,7 @@ index f382576..5dfe9eb 100644
  	/* phystokv() must still refer to the bootstrap aperture here. */
  	sweet_early_map_final();
  #endif
-@@ -2202,7 +2206,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2202,7 +2213,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  
  	ml_enable_monitor();
  
