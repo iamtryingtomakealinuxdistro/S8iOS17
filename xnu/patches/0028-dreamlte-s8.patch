@@ -1,3 +1,15 @@
+diff --git a/osfmk/arm64/arm_init.c b/osfmk/arm64/arm_init.c
+--- a/osfmk/arm64/arm_init.c
++++ b/osfmk/arm64/arm_init.c
+@@ -379,7 +379,7 @@ arm_init(
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+ 	sweet_early_mark(2, "PE_init_platform done");
+ 
+-#if __arm64__
++#if __arm64__ && !defined(SWEET)
+ 	configure_timer_apple_regs();
+ #endif
+ 
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index f382576..5dfe9eb 100644
 --- a/osfmk/arm64/arm_vm_init.c
